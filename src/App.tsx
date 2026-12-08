@@ -18,7 +18,7 @@ type DetectedLine = {
 type ImageSize = { width: number; height: number };
 
 const MAX_FILE_SIZE = 8 * 1024 * 1024;
-const MAX_TEXT_CHANGES = 12;
+const MAX_TEXT_CHANGES = 50;
 const SUPPORTED_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
 
 function otsuThreshold(histogram: Uint32Array, pixelCount: number): number {
@@ -231,7 +231,7 @@ function App() {
       const editableTexts = Array.from(
         new Map(
           uniqueLines
-            .filter((line) => !line.hasNumber)
+            
             .map((line) => [line.text.toLocaleLowerCase(), line.text]),
         ).values(),
       );
