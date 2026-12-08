@@ -1,14 +1,97 @@
 import { ChangeEvent, FormEvent, useEffect, useRef, useState } from "react";
 import { createWorker } from "tesseract.js";
 import Admin from "./AdminSecure";
+import TermsOfUse from "./TermsOfUse";
 
 type Status = "idle" | "processing" | "complete";
 type OcrStatus = "idle" | "scanning" | "complete" | "error";
 type TextChange = { id: number; from: string; to: string };
+type DetectedLine = {
+  id: string;
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  hasNumber: boolean;
+};
+type ImageSize = { width: number; height: number };
 
 const MAX_FILE_SIZE = 8 * 1024 * 1024;
 const MAX_TEXT_CHANGES = 12;
 const SUPPORTED_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
+
+function otsuThreshold(histogram: Uint32Array, pixelCount: number): number {
+  let total = 0;
+  for (let value = 0; value < 256; value++) total += value * histogram[value];
+
+  let backgroundWeight = 0;
+  let backgroundTotal = 0;
+  let bestVariance = -1;
+  let threshold = 180;
+  for (let value = 0; value < 256; value++) {
+    backgroundWeight += histogram[value];
+    if (backgroundWeight === 0) continue;
+    const foregroundWeight = pixelCount - backgroundWeight;
+    if (foregroundWeight === 0) break;
+    backgroundTotal += value * histogram[value];
+    const backgroundMean = backgroundTotal / backgroundWeight;
+    const foregroundMean = (total - backgroundTotal) / foregroundWeight;
+    const variance = backgroundWeight * foregroundWeight * (backgroundMean - foregroundMean) ** 2;
+    if (variance > bestVariance) {
+      bestVariance = variance;
+      threshold = value;
+    }
+  }
+  return Math.min(220, Math.max(110, threshold + 18));
+}
+
+async function preprocessForOcr(selected: File): Promise<{
+  image: Blob;
+  size: ImageSize;
+}> {
+  const bitmap = await createImageBitmap(selected);
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    if (!context) throw new Error("Image preprocessing is unavailable in this browser.");
+
+    context.drawImage(bitmap, 0, 0);
+    const imageData = context.getImageData(0, 0, canvas.width, canvas.height);
+    const histogram = new Uint32Array(256);
+    for (let index = 0; index < imageData.data.length; index += 4) {
+      histogram[
+        Math.min(imageData.data[index], imageData.data[index + 1], imageData.data[index + 2])
+      ]++;
+    }
+    const threshold = otsuThreshold(histogram, canvas.width * canvas.height);
+    for (let index = 0; index < imageData.data.length; index += 4) {
+      const minimumChannel = Math.min(
+        imageData.data[index],
+        imageData.data[index + 1],
+        imageData.data[index + 2],
+      );
+      const output = minimumChannel <= threshold ? 0 : 255;
+      imageData.data[index] = output;
+      imageData.data[index + 1] = output;
+      imageData.data[index + 2] = output;
+      imageData.data[index + 3] = 255;
+    }
+    context.putImageData(imageData, 0, 0);
+
+    const image = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (blob) => (blob ? resolve(blob) : reject(new Error("The image could not be prepared."))),
+        "image/png",
+      );
+    });
+    return { image, size: { width: canvas.width, height: canvas.height } };
+  } finally {
+    bitmap.close();
+  }
+}
 
 function UploadIcon() {
   return (
@@ -57,11 +140,15 @@ function App() {
   const [textChanges, setTextChanges] = useState<TextChange[]>([{ id: 1, from: "", to: "" }]);
   const [resultDataUrl, setResultDataUrl] = useState("");
   const [detectedTexts, setDetectedTexts] = useState<string[]>([]);
+  const [detectedLines, setDetectedLines] = useState<DetectedLine[]>([]);
+  const [ocrImageSize, setOcrImageSize] = useState<ImageSize | null>(null);
   const [ocrStatus, setOcrStatus] = useState<OcrStatus>("idle");
   const [ocrProgress, setOcrProgress] = useState(0);
   const [status, setStatus] = useState<Status>("idle");
   const [error, setError] = useState("");
   const [actionMessage, setActionMessage] = useState("");
+  const [termsOpen, setTermsOpen] = useState(false);
+  const [termsAccepted, setTermsAccepted] = useState(false);
   const uploadInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const nextChangeIdRef = useRef(2);
@@ -88,6 +175,8 @@ function App() {
     if (runId !== ocrRunRef.current) return;
 
     setDetectedTexts([]);
+    setDetectedLines([]);
+    setOcrImageSize(null);
     setOcrStatus("scanning");
     setOcrProgress(0);
 
@@ -105,28 +194,58 @@ function App() {
       }
 
       ocrWorkerRef.current = worker;
-      const result = await worker.recognize(selected, { rotateAuto: true }, { blocks: true });
-      const lines =
+      const processed = await preprocessForOcr(selected);
+      if (runId !== ocrRunRef.current) {
+        await worker.terminate();
+        return;
+      }
+      const result = await worker.recognize(processed.image, {}, { blocks: true });
+      const lines: DetectedLine[] =
         result.data.blocks?.flatMap((block) =>
           block.paragraphs.flatMap((paragraph) =>
             paragraph.lines
-              .filter((line) => line.confidence >= 35)
-              .map((line) => line.text.replace(/\s+/g, " ").trim())
-              .filter((line) => line.length > 1 && line.length <= 160),
+              .filter((line) => line.confidence >= 20)
+              .map((line, index) => {
+                const text = line.text.replace(/\s+/g, " ").trim();
+                return {
+                  id: `${line.bbox.x0}-${line.bbox.y0}-${index}-${text}`,
+                  text,
+                  x: line.bbox.x0,
+                  y: line.bbox.y0,
+                  width: Math.max(1, line.bbox.x1 - line.bbox.x0),
+                  height: Math.max(1, line.bbox.y1 - line.bbox.y0),
+                  hasNumber: /\d/.test(text),
+                };
+              })
+              .filter((line) => line.text.length > 0 && line.text.length <= 160),
           ),
         ) ?? [];
       const uniqueLines = Array.from(
-        new Map(lines.map((line) => [line.toLocaleLowerCase(), line])).values(),
-      ).slice(0, 40);
+        new Map(
+          lines.map((line) => [
+            `${line.text.toLocaleLowerCase()}-${line.x}-${line.y}-${line.width}-${line.height}`,
+            line,
+          ]),
+        ).values(),
+      );
+      const editableTexts = Array.from(
+        new Map(
+          uniqueLines
+            .filter((line) => !line.hasNumber)
+            .map((line) => [line.text.toLocaleLowerCase(), line.text]),
+        ).values(),
+      );
 
       if (runId === ocrRunRef.current) {
-        setDetectedTexts(uniqueLines);
-        if (uniqueLines.length) {
+        setDetectedLines(uniqueLines);
+        setOcrImageSize(processed.size);
+        setDetectedTexts(editableTexts);
+        if (editableTexts.length) {
           setTextChanges((current) => {
             const hasManualInput = current.some((change) => change.from.trim() || change.to.trim());
             if (hasManualInput) return current;
 
-            return uniqueLines.slice(0, MAX_TEXT_CHANGES).map((text) => ({
+            return editableTexts.slice(0, MAX_TEXT_CHANGES).map((text) => ({
               id: nextChangeIdRef.current++,
               from: text,
               to: "",
@@ -239,6 +358,7 @@ function App() {
 
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
+    setTermsAccepted(true);
 
     const changes = textChanges
       .filter((change) => change.from.trim() && change.to.trim())
@@ -312,6 +432,8 @@ function App() {
     setPreviewUrl("");
     setTextChanges([emptyTextChange()]);
     setDetectedTexts([]);
+    setDetectedLines([]);
+    setOcrImageSize(null);
     setOcrStatus("idle");
     setOcrProgress(0);
     setResultDataUrl("");
@@ -340,6 +462,8 @@ function App() {
       setPreviewUrl(URL.createObjectURL(resultFile));
       setTextChanges([emptyTextChange()]);
       setDetectedTexts([]);
+      setDetectedLines([]);
+      setOcrImageSize(null);
       setOcrStatus("idle");
       setOcrProgress(0);
       setResultDataUrl("");
@@ -413,9 +537,13 @@ function App() {
             <span className="text-[15px] font-bold tracking-[-0.02em]">paperwork</span>
           </a>
           <div className="flex items-center gap-4 sm:gap-7">
-            <span className="text-xs font-bold text-[#18302b] underline decoration-[#b3d93d] decoration-2 underline-offset-4 transition hover:decoration-[#18302b] sm:text-sm">
+            <button
+              className="text-xs font-bold text-[#18302b] underline decoration-[#b3d93d] decoration-2 underline-offset-4 transition hover:decoration-[#18302b] sm:text-sm"
+              onClick={() => setTermsOpen(true)}
+              type="button"
+            >
               Legal Usage &amp; Terms
-            </span>
+            </button>
             <a
               className="hidden text-sm font-semibold text-[#18302b]/65 transition hover:text-[#18302b] sm:block"
               href="mailto:hello@paperwork.example"
@@ -460,12 +588,29 @@ function App() {
                 </h2>
 
                 {previewUrl ? (
-                  <div className="relative mt-4 overflow-hidden rounded-2xl border border-[#18302b]/15 bg-[#e9e6df]">
-                    <img
-                      className="h-52 w-full object-contain"
-                      src={previewUrl}
-                      alt="Selected document preview"
-                    />
+                  <div className="relative mt-4 flex min-h-52 justify-center overflow-hidden rounded-2xl border border-[#18302b]/15 bg-[#e9e6df]">
+                    <div className="relative inline-block max-w-full">
+                      <img
+                        className="block max-h-52 max-w-full object-contain"
+                        src={previewUrl}
+                        alt="Selected document preview"
+                      />
+                      {ocrImageSize &&
+                        detectedLines.map((line) => (
+                          <span
+                            aria-hidden="true"
+                            className="pointer-events-none absolute border-2 border-[#1683ff] bg-[#1683ff]/15 shadow-[0_0_0_1px_rgba(255,255,255,0.7)]"
+                            key={line.id}
+                            style={{
+                              left: `${(line.x / ocrImageSize.width) * 100}%`,
+                              top: `${(line.y / ocrImageSize.height) * 100}%`,
+                              width: `${(line.width / ocrImageSize.width) * 100}%`,
+                              height: `${(line.height / ocrImageSize.height) * 100}%`,
+                            }}
+                            title={line.text}
+                          />
+                        ))}
+                    </div>
                     <div className="absolute inset-x-3 bottom-3 flex items-center justify-between gap-3 rounded-xl bg-[#18302b]/90 px-4 py-3 text-white backdrop-blur">
                       <p className="min-w-0 truncate text-sm font-medium">{file?.name}</p>
                       <button
@@ -530,9 +675,9 @@ function App() {
                       </p>
                       <p className="mt-1 text-sm text-[#18302b]/60">
                         {ocrStatus === "scanning"
-                          ? "Reading text from your image…"
-                          : detectedTexts.length
-                            ? "Detected lines are selected automatically. Tap to add or remove."
+                          ? "Analyzing full RGB channels and finding text lines…"
+                          : detectedLines.length
+                            ? `${detectedLines.length} line${detectedLines.length === 1 ? "" : "s"} highlighted in blue.`
                             : "No text selected. You can type it manually below."}
                       </p>
                     </div>
@@ -567,7 +712,7 @@ function App() {
                             textChanges.filter((change) => detectedTexts.includes(change.from))
                               .length
                           }{" "}
-                          selected
+                          nonnumeric selected
                         </span>
                         <button
                           className="text-xs font-bold underline decoration-[#b3d93d] decoration-2 underline-offset-4"
@@ -601,8 +746,9 @@ function App() {
                   )}
 
                   <p className="mt-3 text-[11px] text-[#18302b]/45">
-                    Text detection runs on this device. Review the selected wording before
-                    submitting.
+                    Minimum-RGB preprocessing helps preserve saturated colored text and symbols.
+                    Review every blue highlight; digit-bearing lines are not added to editable rows
+                    automatically.
                   </p>
                 </div>
               )}
@@ -784,13 +930,31 @@ function App() {
                   </div>
                 </div>
               ) : (
-                <button
-                  className="mt-6 flex w-full items-center justify-center rounded-2xl bg-[#18302b] px-6 py-4 font-bold text-white transition hover:bg-[#284a42] disabled:cursor-wait disabled:opacity-70"
-                  type="submit"
-                  disabled={status === "processing"}
-                >
-                  {status === "processing" ? "Editing your image…" : "Submit document"}
-                </button>
+                <>
+                  <div className="mt-6 flex items-center justify-center gap-2">
+                    <input
+                      aria-label="Terms agreement status"
+                      checked={termsAccepted}
+                      className="size-4 shrink-0 accent-[#4CAF50]"
+                      readOnly
+                      type="checkbox"
+                    />
+                    <button
+                      className="text-center text-sm font-semibold text-[#18302b]/65 underline decoration-[#b3d93d] decoration-2 underline-offset-4 transition hover:text-[#18302b]"
+                      onClick={() => setTermsOpen(true)}
+                      type="button"
+                    >
+                      I agree to the Terms of Use and Acceptable Use Policy
+                    </button>
+                  </div>
+                  <button
+                    className="mt-3 flex w-full items-center justify-center rounded-2xl bg-[#18302b] px-6 py-4 font-bold text-white transition hover:bg-[#284a42] disabled:cursor-wait disabled:opacity-70"
+                    type="submit"
+                    disabled={status === "processing"}
+                  >
+                    {status === "processing" ? "Editing your image…" : "Agree & submit document"}
+                  </button>
+                </>
               )}
 
               <a
@@ -803,6 +967,7 @@ function App() {
           </section>
         </div>
       </div>
+      <TermsOfUse open={termsOpen} onClose={() => setTermsOpen(false)} />
     </main>
   );
 }

@@ -5,7 +5,7 @@ const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const RETYPE_ENDPOINT = 'https://type-magic-retouch.lovable.app/api/public/v1/edit-text';
 
 if (function_exists('set_time_limit')) {
-    @set_time_limit(190);
+    @set_time_limit(225);
 }
 
 header('Content-Type: application/json; charset=utf-8');
@@ -65,6 +65,169 @@ function release_document_lock(PDO $database, int $inviteId, ?string $documentHa
         'document_hash' => $documentHash,
         'id' => $inviteId,
     ]);
+}
+
+function find_image_candidate(array $response, int $depth = 0): ?string
+{
+    if ($depth > 3) {
+        return null;
+    }
+
+    $imageKeys = [
+        'image',
+        'imageDataUrl',
+        'imageUrl',
+        'image_url',
+        'editedImage',
+        'editedImageUrl',
+        'edited_image_url',
+        'outputImage',
+        'outputImageUrl',
+        'output_image_url',
+        'url',
+        'base64',
+    ];
+    foreach ($imageKeys as $key) {
+        if (isset($response[$key]) && is_string($response[$key]) && trim($response[$key]) !== '') {
+            return trim($response[$key]);
+        }
+        if (isset($response[$key]) && is_array($response[$key])) {
+            $candidate = find_image_candidate($response[$key], $depth + 1);
+            if ($candidate !== null) {
+                return $candidate;
+            }
+        }
+    }
+
+    foreach (['data', 'result', 'output'] as $key) {
+        if (isset($response[$key]) && is_string($response[$key]) && trim($response[$key]) !== '') {
+            return trim($response[$key]);
+        }
+        if (isset($response[$key]) && is_array($response[$key])) {
+            $candidate = find_image_candidate($response[$key], $depth + 1);
+            if ($candidate !== null) {
+                return $candidate;
+            }
+        }
+    }
+
+    return null;
+}
+
+function verified_image_bytes(string $bytes): ?array
+{
+    if ($bytes === '' || strlen($bytes) > MAX_IMAGE_BYTES) {
+        return null;
+    }
+
+    $mimeType = (new finfo(FILEINFO_MIME_TYPE))->buffer($bytes);
+    if (
+        !is_string($mimeType)
+        || !in_array($mimeType, ['image/jpeg', 'image/png', 'image/webp'], true)
+        || @getimagesizefromstring($bytes) === false
+    ) {
+        return null;
+    }
+
+    return [
+        'bytes' => $bytes,
+        'data_url' => 'data:' . $mimeType . ';base64,' . base64_encode($bytes),
+    ];
+}
+
+function public_https_address(string $host): ?string
+{
+    $records = @dns_get_record($host, DNS_A | DNS_AAAA);
+    if (!is_array($records)) {
+        return null;
+    }
+
+    foreach ($records as $record) {
+        $address = $record['ip'] ?? $record['ipv6'] ?? null;
+        if (
+            is_string($address)
+            && filter_var(
+                $address,
+                FILTER_VALIDATE_IP,
+                FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE,
+            ) !== false
+        ) {
+            return $address;
+        }
+    }
+
+    return null;
+}
+
+function download_verified_image(string $url): ?array
+{
+    $parts = parse_url($url);
+    if (
+        !is_array($parts)
+        || strtolower((string) ($parts['scheme'] ?? '')) !== 'https'
+        || !isset($parts['host'])
+        || isset($parts['user'])
+        || isset($parts['pass'])
+        || (isset($parts['port']) && (int) $parts['port'] !== 443)
+    ) {
+        return null;
+    }
+
+    $host = strtolower((string) $parts['host']);
+    $address = public_https_address($host);
+    if ($address === null) {
+        return null;
+    }
+    $resolveAddress = filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false
+        ? '[' . $address . ']'
+        : $address;
+
+    $body = '';
+    $download = curl_init($url);
+    curl_setopt_array($download, [
+        CURLOPT_HTTPGET => true,
+        CURLOPT_HTTPHEADER => [
+            'Accept: image/jpeg, image/png, image/webp',
+            'User-Agent: Paperwork/1.0',
+        ],
+        CURLOPT_CONNECTTIMEOUT => 10,
+        CURLOPT_TIMEOUT => 30,
+        CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
+        CURLOPT_RESOLVE => [$host . ':443:' . $resolveAddress],
+        CURLOPT_WRITEFUNCTION => static function ($handle, string $chunk) use (&$body): int {
+            if (strlen($body) + strlen($chunk) > MAX_IMAGE_BYTES) {
+                return 0;
+            }
+            $body .= $chunk;
+            return strlen($chunk);
+        },
+    ]);
+    $downloaded = curl_exec($download);
+    $status = (int) curl_getinfo($download, CURLINFO_RESPONSE_CODE);
+    $curlError = curl_errno($download);
+    curl_close($download);
+
+    if ($downloaded !== true || $curlError !== 0 || $status < 200 || $status >= 300) {
+        return null;
+    }
+
+    return verified_image_bytes($body);
+}
+
+function normalize_retype_image(string $candidate): ?array
+{
+    if (preg_match('#^data:image/(?:jpeg|png|webp);base64,(.+)$#s', $candidate, $matches) === 1) {
+        $bytes = base64_decode($matches[1], true);
+        return is_string($bytes) ? verified_image_bytes($bytes) : null;
+    }
+
+    if (preg_match('#^https://#i', $candidate) === 1) {
+        return download_verified_image($candidate);
+    }
+
+    $bytes = base64_decode($candidate, true);
+    return is_string($bytes) ? verified_image_bytes($bytes) : null;
 }
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
@@ -269,27 +432,12 @@ if ($responseStatus < 200 || $responseStatus >= 300) {
     respond($responseStatus >= 400 && $responseStatus < 500 ? $responseStatus : 502, ['error' => $message]);
 }
 
-$image = null;
-if (is_array($retypeResponse)) {
-    $image = $retypeResponse['image']
-        ?? $retypeResponse['imageDataUrl']
-        ?? $retypeResponse['data']['image']
-        ?? $retypeResponse['data']['imageDataUrl']
-        ?? null;
-}
-if (!is_string($image) || !preg_match('#^data:image/(?:jpeg|png|webp);base64,#', $image)) {
+$imageCandidate = is_array($retypeResponse) ? find_image_candidate($retypeResponse) : null;
+$normalizedImage = is_string($imageCandidate) ? normalize_retype_image($imageCandidate) : null;
+if (!is_array($normalizedImage)) {
     release_document_lock($database, $inviteId);
-    respond(502, ['error' => 'Retype returned an invalid image.']);
+    respond(502, ['error' => 'Retype returned an image format that could not be verified.']);
 }
 
-$separatorPosition = strpos($image, ',');
-$imageBytes = $separatorPosition === false
-    ? false
-    : base64_decode(substr($image, $separatorPosition + 1), true);
-if ($imageBytes === false) {
-    release_document_lock($database, $inviteId);
-    respond(502, ['error' => 'Retype returned an invalid image.']);
-}
-
-release_document_lock($database, $inviteId, hash('sha256', $imageBytes));
-respond(200, ['image' => $image]);
+release_document_lock($database, $inviteId, hash('sha256', $normalizedImage['bytes']));
+respond(200, ['image' => $normalizedImage['data_url']]);
