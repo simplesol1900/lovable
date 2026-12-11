@@ -2,10 +2,10 @@
 declare(strict_types=1);
 
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
-const RETYPE_ENDPOINT = 'https://type-magic-retouch.lovable.app/api/public/v1/edit-text';
+const MAX_CODE_SUBMISSIONS = 2;
 
 if (function_exists('set_time_limit')) {
-    @set_time_limit(225);
+    @set_time_limit(120);
 }
 
 header('Content-Type: application/json; charset=utf-8');
@@ -46,7 +46,7 @@ function required_env(string $name): string
     return (string) $value;
 }
 
-function release_document_lock(PDO $database, int $inviteId, ?string $documentHash = null): void
+function release_document_lock(PDO $database, int $inviteId, ?string $documentHash = null, bool $expireAfterUse = false): void
 {
     if ($documentHash === null) {
         $statement = $database->prepare(
@@ -58,176 +58,229 @@ function release_document_lock(PDO $database, int $inviteId, ?string $documentHa
 
     $statement = $database->prepare(
         'UPDATE paperwork_invites
-         SET document_hash = :document_hash, processing_started_at = NULL
+         SET document_hash = :document_hash,
+             processing_started_at = NULL,
+             active = CASE WHEN :expire_flag = 1 THEN 0 ELSE active END
          WHERE id = :id'
     );
     $statement->execute([
         'document_hash' => $documentHash,
+        'expire_flag' => $expireAfterUse ? 1 : 0,
         'id' => $inviteId,
     ]);
 }
 
-function find_image_candidate(array $response, int $depth = 0): ?string
+function find_system_font(bool $bold = false): ?string
 {
-    if ($depth > 3) {
-        return null;
-    }
-
-    $imageKeys = [
-        'image',
-        'imageDataUrl',
-        'imageUrl',
-        'image_url',
-        'editedImage',
-        'editedImageUrl',
-        'edited_image_url',
-        'outputImage',
-        'outputImageUrl',
-        'output_image_url',
-        'url',
-        'base64',
-    ];
-    foreach ($imageKeys as $key) {
-        if (isset($response[$key]) && is_string($response[$key]) && trim($response[$key]) !== '') {
-            return trim($response[$key]);
-        }
-        if (isset($response[$key]) && is_array($response[$key])) {
-            $candidate = find_image_candidate($response[$key], $depth + 1);
-            if ($candidate !== null) {
-                return $candidate;
-            }
+    $candidates = $bold
+        ? [
+            '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+            '/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf',
+            '/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf',
+            '/usr/share/fonts/liberation/LiberationSans-Bold.ttf',
+            '/usr/share/fonts/truetype/freefont/FreeSansBold.ttf',
+            '/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf',
+        ]
+        : [
+            '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+            '/usr/share/fonts/dejavu/DejaVuSans.ttf',
+            '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf',
+            '/usr/share/fonts/liberation/LiberationSans-Regular.ttf',
+            '/usr/share/fonts/truetype/freefont/FreeSans.ttf',
+            '/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf',
+        ];
+    foreach ($candidates as $path) {
+        if (is_file($path) && is_readable($path)) {
+            return $path;
         }
     }
-
-    foreach (['data', 'result', 'output'] as $key) {
-        if (isset($response[$key]) && is_string($response[$key]) && trim($response[$key]) !== '') {
-            return trim($response[$key]);
-        }
-        if (isset($response[$key]) && is_array($response[$key])) {
-            $candidate = find_image_candidate($response[$key], $depth + 1);
-            if ($candidate !== null) {
-                return $candidate;
-            }
-        }
-    }
-
     return null;
 }
 
-function verified_image_bytes(string $bytes): ?array
+function sample_box_colors($img, int $x, int $y, int $w, int $h, int $imgW, int $imgH): array
 {
-    if ($bytes === '' || strlen($bytes) > MAX_IMAGE_BYTES) {
-        return null;
+    $bgSamples = [];
+    $pad = 3;
+    $x0 = max(0, $x - $pad);
+    $y0 = max(0, $y - $pad);
+    $x1 = min($imgW - 1, $x + $w + $pad);
+    $y1 = min($imgH - 1, $y + $h + $pad);
+
+    for ($px = $x0; $px <= $x1; $px += max(1, (int) (($x1 - $x0) / 20))) {
+        foreach ([$y0, $y1] as $py) {
+            $rgb = imagecolorat($img, $px, $py);
+            $bgSamples[] = [($rgb >> 16) & 0xFF, ($rgb >> 8) & 0xFF, $rgb & 0xFF];
+        }
+    }
+    for ($py = $y0; $py <= $y1; $py += max(1, (int) (($y1 - $y0) / 10))) {
+        foreach ([$x0, $x1] as $px) {
+            $rgb = imagecolorat($img, $px, $py);
+            $bgSamples[] = [($rgb >> 16) & 0xFF, ($rgb >> 8) & 0xFF, $rgb & 0xFF];
+        }
     }
 
-    $mimeType = (new finfo(FILEINFO_MIME_TYPE))->buffer($bytes);
-    if (
-        !is_string($mimeType)
-        || !in_array($mimeType, ['image/jpeg', 'image/png', 'image/webp'], true)
-        || @getimagesizefromstring($bytes) === false
-    ) {
-        return null;
+    $bgR = 255; $bgG = 255; $bgB = 255;
+    if (count($bgSamples) > 0) {
+        usort($bgSamples, fn($a, $b) => ($a[0] + $a[1] + $a[2]) <=> ($b[0] + $b[1] + $b[2]));
+        $mid = $bgSamples[(int) (count($bgSamples) / 2)];
+        [$bgR, $bgG, $bgB] = $mid;
+    }
+
+    $bestDist = -1;
+    $fgR = 24; $fgG = 24; $fgB = 24;
+    $inkPixels = 0;
+    $totalPixels = 0;
+
+    $ix0 = max(0, $x);
+    $iy0 = max(0, $y);
+    $ix1 = min($imgW - 1, $x + $w);
+    $iy1 = min($imgH - 1, $y + $h);
+
+    for ($py = $iy0; $py <= $iy1; $py++) {
+        for ($px = $ix0; $px <= $ix1; $px++) {
+            $totalPixels++;
+            $rgb = imagecolorat($img, $px, $py);
+            $r = ($rgb >> 16) & 0xFF;
+            $g = ($rgb >> 8) & 0xFF;
+            $b = $rgb & 0xFF;
+            $dist = abs($r - $bgR) + abs($g - $bgG) + abs($b - $bgB);
+            if ($dist > 65) {
+                $inkPixels++;
+                if ($dist > $bestDist) {
+                    $bestDist = $dist;
+                    $fgR = $r;
+                    $fgG = $g;
+                    $fgB = $b;
+                }
+            }
+        }
+    }
+
+    $isBold = $totalPixels > 0 && ($inkPixels / $totalPixels) > 0.24;
+    return [
+        'bg' => [$bgR, $bgG, $bgB],
+        'fg' => [$fgR, $fgG, $fgB],
+        'bold' => $isBold,
+    ];
+}
+
+function render_self_hosted_edits(string $tmpPath, string $mimeType, array $changes): array
+{
+    if (!extension_loaded('gd')) {
+        respond(503, ['error' => 'Image processing (PHP GD) is not enabled on this server.']);
+    }
+
+    $rawBytes = file_get_contents($tmpPath);
+    if (!is_string($rawBytes) || $rawBytes === '') {
+        respond(400, ['error' => 'Unable to read uploaded image.']);
+    }
+
+    $img = @imagecreatefromstring($rawBytes);
+    if ($img === false) {
+        respond(415, ['error' => 'Unable to decode uploaded image.']);
+    }
+
+    imagealphablending($img, true);
+    imagesavealpha($img, true);
+    $imgW = imagesx($img);
+    $imgH = imagesy($img);
+
+    $regularFont = find_system_font(false);
+    $boldFont = find_system_font(true) ?? $regularFont;
+
+    foreach ($changes as $change) {
+        $bbox = $change['bbox'] ?? null;
+        if (!is_array($bbox) || !isset($bbox['x'], $bbox['y'], $bbox['width'], $bbox['height'])) {
+            continue;
+        }
+
+        $x = max(0, (int) $bbox['x']);
+        $y = max(0, (int) $bbox['y']);
+        $w = max(4, min($imgW - $x, (int) $bbox['width']));
+        $h = max(4, min($imgH - $y, (int) $bbox['height']));
+
+        $colors = sample_box_colors($img, $x, $y, $w, $h, $imgW, $imgH);
+        [$bgR, $bgG, $bgB] = $colors['bg'];
+        [$fgR, $fgG, $fgB] = $colors['fg'];
+        $fontFile = $colors['bold'] ? $boldFont : $regularFont;
+
+        $bgColor = imagecolorallocate($img, $bgR, $bgG, $bgB);
+        imagefilledrectangle(
+            $img,
+            max(0, $x - 2),
+            max(0, $y - 2),
+            min($imgW - 1, $x + $w + 2),
+            min($imgH - 1, $y + $h + 2),
+            $bgColor
+        );
+
+        $fgColor = imagecolorallocate($img, $fgR, $fgG, $fgB);
+        $text = (string) $change['to'];
+
+        $boxCenter = $x + ($w / 2);
+        $isCentered = abs($boxCenter - ($imgW / 2)) < ($imgW * 0.08);
+        $isRightAligned = !$isCentered && ($x > $imgW * 0.52);
+
+        if ($fontFile !== null && function_exists('imagettftext')) {
+            $fontSize = max(8.0, $h * 0.74);
+            $tb = imagettfbbox($fontSize, 0, $fontFile, $text);
+            $textW = abs($tb[2] - $tb[0]);
+            $textH = abs($tb[7] - $tb[1]);
+
+            $maxAllowedW = $isCentered ? ($imgW * 0.88) : max($w * 1.35, $imgW - $x - 16);
+            if ($textW > $maxAllowedW && $textW > 0) {
+                $fontSize = max(7.0, $fontSize * ($maxAllowedW / $textW));
+                $tb = imagettfbbox($fontSize, 0, $fontFile, $text);
+                $textW = abs($tb[2] - $tb[0]);
+                $textH = abs($tb[7] - $tb[1]);
+            }
+
+            if ($isCentered) {
+                $drawX = (int) round(($imgW - $textW) / 2);
+            } elseif ($isRightAligned) {
+                $drawX = (int) round(($x + $w) - $textW);
+            } else {
+                $drawX = $x;
+            }
+            $drawX = max(4, min($imgW - $textW - 4, $drawX));
+            $drawY = (int) round($y + (($h + $textH) / 2) - 1);
+
+            imagettftext($img, $fontSize, 0, $drawX, $drawY, $fgColor, $fontFile, $text);
+        } else {
+            $gdFont = $h >= 24 ? 5 : ($h >= 16 ? 4 : 3);
+            $charW = imagefontwidth($gdFont);
+            $charH = imagefontheight($gdFont);
+            $textW = strlen($text) * $charW;
+            $drawX = $isCentered
+                ? (int) round(($imgW - $textW) / 2)
+                : ($isRightAligned ? (int) round(($x + $w) - $textW) : $x);
+            $drawY = (int) round($y + (($h - $charH) / 2));
+            imagestring($img, $gdFont, max(2, $drawX), max(2, $drawY), $text, $fgColor);
+        }
+    }
+
+    ob_start();
+    if ($mimeType === 'image/png') {
+        imagepng($img, null, 6);
+        $outMime = 'image/png';
+    } elseif ($mimeType === 'image/webp' && function_exists('imagewebp')) {
+        imagewebp($img, null, 92);
+        $outMime = 'image/webp';
+    } else {
+        imagejpeg($img, null, 94);
+        $outMime = 'image/jpeg';
+    }
+    $outBytes = (string) ob_get_clean();
+    imagedestroy($img);
+
+    if ($outBytes === '') {
+        respond(500, ['error' => 'Failed to encode edited image.']);
     }
 
     return [
-        'bytes' => $bytes,
-        'data_url' => 'data:' . $mimeType . ';base64,' . base64_encode($bytes),
+        'bytes' => $outBytes,
+        'data_url' => 'data:' . $outMime . ';base64,' . base64_encode($outBytes),
     ];
-}
-
-function public_https_address(string $host): ?string
-{
-    $records = @dns_get_record($host, DNS_A | DNS_AAAA);
-    if (!is_array($records)) {
-        return null;
-    }
-
-    foreach ($records as $record) {
-        $address = $record['ip'] ?? $record['ipv6'] ?? null;
-        if (
-            is_string($address)
-            && filter_var(
-                $address,
-                FILTER_VALIDATE_IP,
-                FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE,
-            ) !== false
-        ) {
-            return $address;
-        }
-    }
-
-    return null;
-}
-
-function download_verified_image(string $url): ?array
-{
-    $parts = parse_url($url);
-    if (
-        !is_array($parts)
-        || strtolower((string) ($parts['scheme'] ?? '')) !== 'https'
-        || !isset($parts['host'])
-        || isset($parts['user'])
-        || isset($parts['pass'])
-        || (isset($parts['port']) && (int) $parts['port'] !== 443)
-    ) {
-        return null;
-    }
-
-    $host = strtolower((string) $parts['host']);
-    $address = public_https_address($host);
-    if ($address === null) {
-        return null;
-    }
-    $resolveAddress = filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false
-        ? '[' . $address . ']'
-        : $address;
-
-    $body = '';
-    $download = curl_init($url);
-    curl_setopt_array($download, [
-        CURLOPT_HTTPGET => true,
-        CURLOPT_HTTPHEADER => [
-            'Accept: image/jpeg, image/png, image/webp',
-            'User-Agent: Paperwork/1.0',
-        ],
-        CURLOPT_CONNECTTIMEOUT => 10,
-        CURLOPT_TIMEOUT => 30,
-        CURLOPT_FOLLOWLOCATION => false,
-        CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
-        CURLOPT_RESOLVE => [$host . ':443:' . $resolveAddress],
-        CURLOPT_WRITEFUNCTION => static function ($handle, string $chunk) use (&$body): int {
-            if (strlen($body) + strlen($chunk) > MAX_IMAGE_BYTES) {
-                return 0;
-            }
-            $body .= $chunk;
-            return strlen($chunk);
-        },
-    ]);
-    $downloaded = curl_exec($download);
-    $status = (int) curl_getinfo($download, CURLINFO_RESPONSE_CODE);
-    $curlError = curl_errno($download);
-    curl_close($download);
-
-    if ($downloaded !== true || $curlError !== 0 || $status < 200 || $status >= 300) {
-        return null;
-    }
-
-    return verified_image_bytes($body);
-}
-
-function normalize_retype_image(string $candidate): ?array
-{
-    if (preg_match('#^data:image/(?:jpeg|png|webp);base64,(.+)$#s', $candidate, $matches) === 1) {
-        $bytes = base64_decode($matches[1], true);
-        return is_string($bytes) ? verified_image_bytes($bytes) : null;
-    }
-
-    if (preg_match('#^https://#i', $candidate) === 1) {
-        return download_verified_image($candidate);
-    }
-
-    $bytes = base64_decode($candidate, true);
-    return is_string($bytes) ? verified_image_bytes($bytes) : null;
 }
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
@@ -250,7 +303,7 @@ if ($inviteCode === '' || strlen($inviteCode) > 128) {
 }
 
 $changes = json_decode($changesJson, true);
-if (!is_array($changes) || count($changes) < 1 || count($changes) > 12) {
+if (!is_array($changes) || count($changes) < 1 || count($changes) > 50) {
     respond(400, ['error' => 'Provide valid original and replacement text.']);
 }
 
@@ -279,8 +332,18 @@ foreach ($changes as $change) {
         respond(400, ['error' => 'Each text change must be complete and use a unique original.']);
     }
 
+    $bbox = null;
+    if (isset($change['bbox']) && is_array($change['bbox'])) {
+        $bbox = [
+            'x' => (int) ($change['bbox']['x'] ?? 0),
+            'y' => (int) ($change['bbox']['y'] ?? 0),
+            'width' => (int) ($change['bbox']['width'] ?? 0),
+            'height' => (int) ($change['bbox']['height'] ?? 0),
+        ];
+    }
+
     $seenOriginals[$originalKey] = true;
-    $validatedChanges[] = ['from' => $original, 'to' => $replacement];
+    $validatedChanges[] = ['from' => $original, 'to' => $replacement, 'bbox' => $bbox];
 }
 $changes = $validatedChanges;
 
@@ -303,7 +366,7 @@ $allowedTypes = [
     'image/webp' => 'webp',
 ];
 if (!is_string($mimeType) || !isset($allowedTypes[$mimeType])) {
-    respond(415, ['error' => 'Retype accepts JPG, PNG, or WebP images. PDF is not supported.']);
+    respond(415, ['error' => 'Imaginary Ai accepts JPG, PNG, or WebP images. PDF is not supported.']);
 }
 if (@getimagesize($temporaryPath) === false) {
     respond(415, ['error' => 'The uploaded file is not a valid image.']);
@@ -313,11 +376,12 @@ if (!is_string($inputDocumentHash)) {
     respond(400, ['error' => 'The uploaded image could not be verified.']);
 }
 
-$apiKey = required_env('RETYPE_API_KEY');
 $databaseDsn = required_env('PAPERWORK_DB_DSN');
 $databaseUser = required_env('PAPERWORK_DB_USER');
 $databasePassword = required_env('PAPERWORK_DB_PASSWORD');
 $invitePepper = required_env('PAPERWORK_INVITE_PEPPER');
+
+$expireAfterThisSubmit = false;
 
 try {
     $database = new PDO(
@@ -334,7 +398,7 @@ try {
     $codeHash = hash_hmac('sha256', $inviteCode, $invitePepper);
     $database->beginTransaction();
     $statement = $database->prepare(
-        'SELECT id, document_hash, active, processing_started_at
+        'SELECT id, document_hash, active, usage_count, usage_limit, processing_started_at
          FROM paperwork_invites
          WHERE code_hash = :code_hash
          FOR UPDATE'
@@ -346,9 +410,13 @@ try {
         $database->rollBack();
         respond(403, ['error' => 'This invite code is not valid.']);
     }
-    if ((int) $invite['active'] !== 1) {
+
+    $currentUses = (int) ($invite['usage_count'] ?? 0);
+    $maxAllowedUses = min(MAX_CODE_SUBMISSIONS, max(1, (int) ($invite['usage_limit'] ?? MAX_CODE_SUBMISSIONS)));
+
+    if ((int) $invite['active'] !== 1 || $currentUses >= MAX_CODE_SUBMISSIONS || $currentUses >= $maxAllowedUses) {
         $database->rollBack();
-        respond(403, ['error' => 'This invite code is not active.']);
+        respond(403, ['error' => 'This invite code has expired (maximum 2 submissions reached).']);
     }
     if (
         is_string($invite['document_hash'])
@@ -367,10 +435,14 @@ try {
         respond(409, ['error' => 'An edit is already processing for this document.']);
     }
 
+    $newUsageCount = $currentUses + 1;
+    $expireAfterThisSubmit = ($newUsageCount >= MAX_CODE_SUBMISSIONS);
+
     $update = $database->prepare(
         'UPDATE paperwork_invites
          SET document_hash = COALESCE(document_hash, :document_hash),
-             usage_count = usage_count + 1,
+             usage_count = :new_usage_count,
+             usage_limit = :usage_limit,
              edit_count = edit_count + 1,
              last_used_at = CURRENT_TIMESTAMP,
              processing_started_at = CURRENT_TIMESTAMP
@@ -378,6 +450,8 @@ try {
     );
     $update->execute([
         'document_hash' => $inputDocumentHash,
+        'new_usage_count' => $newUsageCount,
+        'usage_limit' => MAX_CODE_SUBMISSIONS,
         'id' => $invite['id'],
     ]);
     $inviteId = (int) $invite['id'];
@@ -389,55 +463,7 @@ try {
     respond(503, ['error' => 'Invite validation is temporarily unavailable.']);
 }
 
-$request = curl_init(RETYPE_ENDPOINT);
-$forwardImage = new CURLFile(
-    $temporaryPath,
-    $mimeType,
-    'image.' . $allowedTypes[$mimeType],
-);
-curl_setopt_array($request, [
-    CURLOPT_POST => true,
-    CURLOPT_POSTFIELDS => [
-        'image' => $forwardImage,
-        'changes' => json_encode($changes, JSON_UNESCAPED_SLASHES),
-    ],
-    CURLOPT_HTTPHEADER => [
-        'Accept: */*',
-        'Authorization: Bearer ' . $apiKey,
-        'User-Agent: Paperwork/1.0',
-    ],
-    CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_CONNECTTIMEOUT => 15,
-    CURLOPT_TIMEOUT => 180,
-    CURLOPT_FOLLOWLOCATION => false,
-    CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
-]);
+$editedImage = render_self_hosted_edits($temporaryPath, $mimeType, $changes);
 
-$responseBody = curl_exec($request);
-$responseStatus = (int) curl_getinfo($request, CURLINFO_RESPONSE_CODE);
-$curlError = curl_errno($request);
-curl_close($request);
-
-if ($responseBody === false || $curlError !== 0) {
-    release_document_lock($database, $inviteId);
-    respond(504, ['error' => 'Retype did not respond within 180 seconds. The edit was not retried.']);
-}
-
-$retypeResponse = json_decode($responseBody, true);
-if ($responseStatus < 200 || $responseStatus >= 300) {
-    release_document_lock($database, $inviteId);
-    $message = is_array($retypeResponse) && isset($retypeResponse['error'])
-        ? (string) $retypeResponse['error']
-        : 'Retype could not complete the edit.';
-    respond($responseStatus >= 400 && $responseStatus < 500 ? $responseStatus : 502, ['error' => $message]);
-}
-
-$imageCandidate = is_array($retypeResponse) ? find_image_candidate($retypeResponse) : null;
-$normalizedImage = is_string($imageCandidate) ? normalize_retype_image($imageCandidate) : null;
-if (!is_array($normalizedImage)) {
-    release_document_lock($database, $inviteId);
-    respond(502, ['error' => 'Retype returned an image format that could not be verified.']);
-}
-
-release_document_lock($database, $inviteId, hash('sha256', $normalizedImage['bytes']));
-respond(200, ['image' => $normalizedImage['data_url']]);
+release_document_lock($database, $inviteId, hash('sha256', $editedImage['bytes']), $expireAfterThisSubmit);
+respond(200, ['image' => $editedImage['data_url']]);

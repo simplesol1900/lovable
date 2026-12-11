@@ -148,12 +148,27 @@ function App() {
   const [error, setError] = useState("");
   const [actionMessage, setActionMessage] = useState("");
   const [termsOpen, setTermsOpen] = useState(false);
-  const [termsAccepted, setTermsAccepted] = useState(false);
+  const [termsAccepted, setTermsAccepted] = useState(true);
+  const [editProgress, setEditProgress] = useState(0);
+  const submitControllerRef = useRef<AbortController | null>(null);
   const uploadInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const nextChangeIdRef = useRef(2);
   const ocrRunRef = useRef(0);
   const ocrWorkerRef = useRef<Awaited<ReturnType<typeof createWorker>> | null>(null);
+
+  useEffect(() => {
+    if (status !== "processing") return;
+    setEditProgress(8);
+    const interval = window.setInterval(() => {
+      setEditProgress((prev) => {
+        if (prev >= 95) return 95;
+        const step = prev < 45 ? 7 : prev < 75 ? 4 : 1;
+        return Math.min(95, prev + step);
+      });
+    }, 450);
+    return () => window.clearInterval(interval);
+  }, [status]);
 
   useEffect(() => {
     const handleHashChange = () => setAdminMode(window.location.hash === "#admin");
@@ -362,7 +377,19 @@ function App() {
 
     const changes = textChanges
       .filter((change) => change.from.trim() && change.to.trim())
-      .map((change) => ({ from: change.from.trim(), to: change.to.trim() }));
+      .map((change) => {
+        const orig = change.from.trim();
+        const match =
+          detectedLines.find((l) => l.text.toLowerCase() === orig.toLowerCase()) ||
+          detectedLines.find((l) => l.text.toLowerCase().includes(orig.toLowerCase()));
+        return {
+          from: orig,
+          to: change.to.trim(),
+          bbox: match
+            ? { x: match.x, y: match.y, width: match.width, height: match.height }
+            : null,
+        };
+      });
 
     if (!inviteCode.trim() || !file || changes.length === 0) {
       setError(
@@ -379,6 +406,7 @@ function App() {
     setActionMessage("");
     setStatus("processing");
     const controller = new AbortController();
+    submitControllerRef.current = controller;
     const timeout = window.setTimeout(() => controller.abort(), 180_000);
 
     try {
@@ -405,6 +433,7 @@ function App() {
         throw new Error("Retype returned an invalid image.");
       }
 
+      setEditProgress(100);
       setResultDataUrl(data.image);
       setStatus("complete");
     } catch (submitError) {
@@ -419,6 +448,7 @@ function App() {
             : "The edit could not be completed.",
       );
     } finally {
+      submitControllerRef.current = null;
       window.clearTimeout(timeout);
     }
   }
@@ -931,29 +961,97 @@ function App() {
                 </div>
               ) : (
                 <>
-                  <div className="mt-6 flex items-center justify-center gap-2">
-                    <input
-                      aria-label="Terms agreement status"
-                      checked={termsAccepted}
-                      className="size-4 shrink-0 accent-[#4CAF50]"
-                      readOnly
-                      type="checkbox"
-                    />
+                  <div className="mt-6 flex items-start gap-3">
                     <button
-                      className="text-center text-sm font-semibold text-[#18302b]/65 underline decoration-[#b3d93d] decoration-2 underline-offset-4 transition hover:text-[#18302b]"
+                      aria-checked={termsAccepted}
+                      aria-label="Terms agreement status"
+                      className={`mt-0.5 grid size-6 shrink-0 place-items-center rounded-md border transition ${
+                        termsAccepted
+                          ? "border-[#1668e3] bg-[#1668e3] text-white shadow-xs"
+                          : "border-[#18302b]/30 bg-white text-transparent"
+                      }`}
+                      onClick={() => setTermsAccepted((prev) => !prev)}
+                      role="checkbox"
+                      type="button"
+                    >
+                      <svg
+                        aria-hidden="true"
+                        className="size-4"
+                        fill="none"
+                        viewBox="0 0 24 24"
+                        stroke="currentColor"
+                        strokeWidth="3"
+                      >
+                        <path strokeLinecap="round" strokeLinejoin="round" d="M5 12.5l4.5 4.5L19 7" />
+                      </svg>
+                    </button>
+                    <button
+                      className="text-left text-xs font-semibold leading-relaxed text-[#18302b]/75 underline decoration-[#b3d93d] decoration-2 underline-offset-4 transition hover:text-[#18302b]"
                       onClick={() => setTermsOpen(true)}
                       type="button"
                     >
-                      I agree to the Terms of Use and Acceptable Use Policy
+                      IF I CLICK SUBMIT ,THAT MEANS I HAVE READ LEGAL USAGE TERMS ABOVE AND  AGREED TO USE THIS FOR GOOD PURPOSES ONLY AND NOT TRY TO DEFRAUD SOME ONE BY MAKING A FAKE DOCUMENT OR RECEIPT TO GET GOODS OR SERVICES FROM THEM.
                     </button>
                   </div>
-                  <button
-                    className="mt-3 flex w-full items-center justify-center rounded-2xl bg-[#18302b] px-6 py-4 font-bold text-white transition hover:bg-[#284a42] disabled:cursor-wait disabled:opacity-70"
-                    type="submit"
-                    disabled={status === "processing"}
-                  >
-                    {status === "processing" ? "Editing your image…" : "Agree & submit document"}
-                  </button>
+
+                  {status === "processing" ? (
+                    <div className="mt-4 flex items-center justify-between gap-3 rounded-2xl border border-[#18302b]/15 bg-white px-4 py-3.5 shadow-sm">
+                      <div className="flex min-w-0 items-center gap-3">
+                        <div className="grid size-12 shrink-0 place-items-center rounded-xl bg-[#dce5f7] text-[#2c4a8c]">
+                          <svg aria-hidden="true" className="size-7" fill="currentColor" viewBox="0 0 24 24">
+                            <path d="M6 2a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8l-6-6H6zm7 1.5L18.5 9H13V3.5zM8.5 14a1.5 1.5 0 110-3 1.5 1.5 0 010 3zm-1.5 5l3.5-4.5 2.5 3 2-2.5 3 4H7z" />
+                          </svg>
+                        </div>
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-bold text-[#18302b]">
+                            {file?.name || "document.jpg"}
+                          </p>
+                          <p className="mt-0.5 flex items-center gap-1.5 text-xs font-bold text-[#1668e3]">
+                            <span>Editing...</span>
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-3">
+                        <div className="relative grid size-12 place-items-center">
+                          <svg className="size-12 -rotate-90" viewBox="0 0 44 44">
+                            <circle cx="22" cy="22" r="18" fill="none" stroke="#e2e8f5" strokeWidth="4" />
+                            <circle
+                              cx="22"
+                              cy="22"
+                              r="18"
+                              fill="none"
+                              stroke="#1668e3"
+                              strokeWidth="4"
+                              strokeLinecap="round"
+                              strokeDasharray={113.1}
+                              strokeDashoffset={113.1 - (113.1 * editProgress) / 100}
+                            />
+                          </svg>
+                          <span className="absolute text-[11px] font-extrabold text-[#18302b]">
+                            {editProgress}%
+                          </span>
+                        </div>
+                        <button
+                          aria-label="Cancel editing"
+                          className="grid size-8 place-items-center rounded-full text-[#18302b]/60 transition hover:bg-[#f3f1ec] hover:text-[#18302b]"
+                          onClick={() => submitControllerRef.current?.abort()}
+                          type="button"
+                        >
+                          <svg aria-hidden="true" className="size-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.2">
+                            <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+                          </svg>
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      className="mt-3 flex w-full items-center justify-center rounded-2xl bg-[#18302b] px-6 py-4 font-bold text-white transition hover:bg-[#284a42]"
+                      type="submit"
+                    >
+                      Agree & submit document
+                    </button>
+                  )}
                 </>
               )}
 

@@ -469,7 +469,7 @@ if ($count === false) {
 $alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 $pepper = admin_setting($config, 'PAPERWORK_INVITE_PEPPER');
 $insert = $database->prepare(
-    'INSERT INTO paperwork_invites (code_hash, usage_limit) VALUES (:code_hash, 1)'
+    'INSERT INTO paperwork_invites (code_hash, usage_limit) VALUES (:code_hash, 2)'
 );
 $codes = [];
 while (count($codes) < $count) {
